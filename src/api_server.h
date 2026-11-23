@@ -112,8 +112,6 @@ typedef struct {
     double      keyframe_every_s;
 } api_session;
 
-/* Dynamic service port rediscovery over RSD */
-int rsd_enumerate(const char *addr, long port, api_session *out);
 
 /* Serve until the process is killed. Returns non-zero if the listeners could not be created. */
 int api_serve(api_session *session);
