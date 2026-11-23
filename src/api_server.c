@@ -894,8 +894,8 @@ static void method_touch(int fd, long id, const char *line, int is_swipe)
  * restart is exactly the stale-session shape bug #7 punishes; nothing here is worth reusing. */
 static int relay_open(const api_session *sess, long port, int read_timeout_s)
 {
-    (void)read_timeout_s;   /* tun_connect applies its own timeout; lwIP has no per-socket knob */
-    return tun_connect(sess->tunnel_addr, (int)port, 3);
+    int to = read_timeout_s > 0 ? read_timeout_s : 15;
+    return tun_connect(sess->tunnel_addr, (int)port, to);
 }
 
 static int recvn(int fd, uint8_t *buf, size_t n)

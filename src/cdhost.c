@@ -254,6 +254,7 @@ static int utun_open(char *ifname, size_t ifname_len) {
 
 static int utun_configure(const char *ifname, const char *ours, const char *device, long mtu) {
     run_cmd("ip link set dev %s up", ifname);
+    run_cmd("ip link set dev %s txqueuelen 5000 2>/dev/null || true", ifname);
     if (mtu > 0) run_cmd("ip link set dev %s mtu %ld", ifname, mtu);
     if (run_cmd("ip -6 addr add %s/64 dev %s nodad 2>/dev/null || ip -6 addr change %s/64 dev %s nodad", ours, ifname, ours, ifname) != 0)
         return -1;
