@@ -3083,7 +3083,7 @@ static void method_key(int fd, long id, const char *line)
         reply_error(fd, id, "hid_error", "failed to inject HID keystrokes");
         return;
     }
-    reply_ok(fd, id, "\"keystrokes_injected\"");
+    send_line(fd, "{\"id\":%ld,\"ok\":true,\"result\":{\"status\":\"keystrokes_injected\"}}", id);
 }
 
 static void dispatch(int fd, const char *line)
