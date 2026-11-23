@@ -544,6 +544,108 @@ static int indigo_press(const api_session *sess, uint64_t usage_page, uint64_t u
     return 0;
 }
 
+static int indigo_type_char(const api_session *sess, char ch)
+{
+    uint64_t code = 0;
+    int shift = 0;
+
+    if (ch >= 'a' && ch <= 'z') {
+        code = 0x04 + (ch - 'a');
+    } else if (ch >= 'A' && ch <= 'Z') {
+        code = 0x04 + (ch - 'A');
+        shift = 1;
+    } else if (ch >= '1' && ch <= '9') {
+        code = 0x1E + (ch - '1');
+    } else if (ch == '0') {
+        code = 0x27;
+    } else {
+        switch (ch) {
+            case '\n': case '\r': code = 0x28; break; /* Return */
+            case '\b': code = 0x2A; break;            /* Backspace / Delete */
+            case '\t': code = 0x2B; break;            /* Tab */
+            case ' ':  code = 0x2C; break;            /* Space */
+            case '-':  code = 0x2D; break;
+            case '_':  code = 0x2D; shift = 1; break;
+            case '=':  code = 0x2E; break;
+            case '+':  code = 0x2E; shift = 1; break;
+            case '[':  code = 0x2F; break;
+            case '{':  code = 0x2F; shift = 1; break;
+            case ']':  code = 0x30; break;
+            case '}':  code = 0x30; shift = 1; break;
+            case '\\': code = 0x31; break;
+            case '|':  code = 0x31; shift = 1; break;
+            case ';':  code = 0x33; break;
+            case ':':  code = 0x33; shift = 1; break;
+            case '\'': code = 0x34; break;
+            case '"':  code = 0x34; shift = 1; break;
+            case '`':  code = 0x35; break;
+            case '~':  code = 0x35; shift = 1; break;
+            case ',':  code = 0x36; break;
+            case '<':  code = 0x36; shift = 1; break;
+            case '.':  code = 0x37; break;
+            case '>':  code = 0x37; shift = 1; break;
+            case '/':  code = 0x38; break;
+            case '?':  code = 0x38; shift = 1; break;
+            case '!':  code = 0x1E; shift = 1; break;
+            case '@':  code = 0x1F; shift = 1; break;
+            case '#':  code = 0x20; shift = 1; break;
+            case '$':  code = 0x21; shift = 1; break;
+            case '%':  code = 0x22; shift = 1; break;
+            case '^':  code = 0x23; shift = 1; break;
+            case '&':  code = 0x24; shift = 1; break;
+            case '*':  code = 0x25; shift = 1; break;
+            case '(':  code = 0x26; shift = 1; break;
+            case ')':  code = 0x27; shift = 1; break;
+            default:   return 0; /* Ignore unsupported character */
+        }
+    }
+
+    pthread_mutex_lock(&g_indigo_lock);
+    svc_conn *c = indigo_get_conn(sess);
+    if (!c) {
+        pthread_mutex_unlock(&g_indigo_lock);
+        return -1;
+    }
+
+    if (shift) {
+        /* Left Shift (Usage 0xE1) Down */
+        indigo_send_button_state(&c->s, 0x07, 0xE1, 1);
+        struct timespec s_dwell = {0, 8 * 1000000L};
+        nanosleep(&s_dwell, NULL);
+    }
+
+    /* Key Down (Usage Page 0x07 = Keyboard) */
+    indigo_send_button_state(&c->s, 0x07, code, 1);
+    struct timespec k_dwell = {0, 15 * 1000000L};
+    nanosleep(&k_dwell, NULL);
+
+    /* Key Up */
+    indigo_send_button_state(&c->s, 0x07, code, 2);
+
+    if (shift) {
+        struct timespec s_up = {0, 8 * 1000000L};
+        nanosleep(&s_up, NULL);
+        /* Left Shift Up */
+        indigo_send_button_state(&c->s, 0x07, 0xE1, 2);
+    }
+
+    struct timespec settle = {0, 12 * 1000000L};
+    nanosleep(&settle, NULL);
+    pthread_mutex_unlock(&g_indigo_lock);
+    return 0;
+}
+
+static int indigo_type_text(const api_session *sess, const char *text)
+{
+    if (!text) return 0;
+    while (*text) {
+        if (indigo_type_char(sess, *text++) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 /* Hardware-style buttons, expressed via native CoreDevice Indigo HID or edge gestures. */
 static void perform_edge_flick(svc_conn *c, double from_y, double to_y, int steps, long step_ms)
 {
@@ -2961,6 +3063,29 @@ static int listen_on(int port)
     return fd;
 }
 
+static void method_key(int fd, long id, const char *line)
+{
+    const api_session *sess = g_session;
+    char text[4096] = {0};
+    if (json_string_field(line, "text", text, sizeof text) != 0) {
+        if (json_string_field(line, "key", text, sizeof text) != 0) {
+            reply_error(fd, id, "bad_request", "key/type requires \"text\"");
+            return;
+        }
+    }
+
+    if (!sess || !sess->indigo_port) {
+        reply_error(fd, id, "unavailable", "device did not offer coredevice.hid.indigo");
+        return;
+    }
+
+    if (indigo_type_text(sess, text) != 0) {
+        reply_error(fd, id, "hid_error", "failed to inject HID keystrokes");
+        return;
+    }
+    reply_ok(fd, id, "\"keystrokes_injected\"");
+}
+
 static void dispatch(int fd, const char *line)
 {
     long id = json_number_field(line, "id", 0);
@@ -3004,6 +3129,7 @@ static void dispatch(int fd, const char *line)
     if (!strcmp(method, "take_screenshot") || !strcmp(method, "screenshot")) { method_screenshot(fd, id); return; }
     if (!strcmp(method, "tap") || !strcmp(method, "touch")) { method_touch(fd, id, line, 0); return; }
     if (!strcmp(method, "swipe"))             { method_touch(fd, id, line, 1); return; }
+    if (!strcmp(method, "key") || !strcmp(method, "type")) { method_key(fd, id, line); return; }
 
     /* Named explicitly rather than lumped into one message, so the log says which capability is
      * missing rather than that something is. */
