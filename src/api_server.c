@@ -686,7 +686,9 @@ static void method_button_named(int fd, long id, const char *button)
     /* 1. If Indigo HID service is available, dispatch native hardware button */
     if (sess->indigo_port) {
         int rc = -1;
-        if (!strcmp(button, "lock") || !strcmp(button, "power")) {
+        if (!strcmp(button, "home")) {
+            rc = indigo_press(sess, 0x0C, 0x40, 50); /* Consumer / Menu (Home) */
+        } else if (!strcmp(button, "lock") || !strcmp(button, "power")) {
             rc = indigo_press(sess, 0x0C, 0x30, 500); /* Consumer / Power */
         } else if (!strcmp(button, "volume_up") || !strcmp(button, "volumeUp")) {
             rc = indigo_press(sess, 0x0C, 0xE9, 50); /* Consumer / Volume Increment */
