@@ -364,7 +364,7 @@ static void *pump_device_to_host(void *arg) {
 }
 
 /* Defined below, at Layer 3b; the attach path probes candidate ports with it. */
-int rsd_enumerate(const char *addr, long port, api_session *out);
+static int rsd_enumerate(const char *addr, long port, api_session *out);
 
 /* ------------------------------------------------ attaching to an EXISTING CoreDevice tunnel
  *
@@ -626,7 +626,7 @@ static int rsd_connect(const char *addr, long port)
 /* Ask RSD what the device offers, and print it. Returns the number of services, or -1. */
 static pthread_mutex_t g_rsd_enumerate_lock = PTHREAD_MUTEX_INITIALIZER;
 
-int rsd_enumerate(const char *addr, long port, api_session *out)
+static int rsd_enumerate(const char *addr, long port, api_session *out)
 {
     pthread_mutex_lock(&g_rsd_enumerate_lock);
     int fd = rsd_connect(addr, port);

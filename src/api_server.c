@@ -442,20 +442,6 @@ static int hid_send(rp_rxpc_session *s, const uint8_t report[58])
     return rp_rxpc_send(s, body, w.len, 0);
 }
 
-static pthread_mutex_t g_rsd_refresh_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static void api_refresh_services(void)
-{
-    pthread_mutex_lock(&g_rsd_refresh_lock);
-    api_session *sess = (api_session *)g_session;
-    if (sess && sess->rsd_port > 0 && sess->tunnel_addr) {
-        printf("  [RSD] Refreshing dynamic service ports from [%s]:%ld...\n",
-               sess->tunnel_addr, sess->rsd_port);
-        rsd_enumerate(sess->tunnel_addr, sess->rsd_port, sess);
-    }
-    pthread_mutex_unlock(&g_rsd_refresh_lock);
-}
-
 static svc_conn g_hid_conn;
 static int g_hid_connected = 0;
 static pthread_mutex_t g_hid_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -469,12 +455,6 @@ static svc_conn *hid_get_conn(const api_session *sess)
         svc_close(&g_hid_conn);
         g_hid_connected = 0;
     }
-    if (sess->hid_port && svc_open(&g_hid_conn, sess->tunnel_addr, sess->hid_port) == 0) {
-        g_hid_connected = 1;
-        return &g_hid_conn;
-    }
-    /* Dynamic port may have rotated on device - refresh and retry once */
-    api_refresh_services();
     if (sess->hid_port && svc_open(&g_hid_conn, sess->tunnel_addr, sess->hid_port) == 0) {
         g_hid_connected = 1;
         return &g_hid_conn;
@@ -503,12 +483,6 @@ static svc_conn *indigo_get_conn(const api_session *sess)
         svc_close(&g_indigo_conn);
         g_indigo_connected = 0;
     }
-    if (sess->indigo_port && svc_open(&g_indigo_conn, sess->tunnel_addr, sess->indigo_port) == 0) {
-        g_indigo_connected = 1;
-        return &g_indigo_conn;
-    }
-    /* Dynamic port may have rotated on device - refresh and retry once */
-    api_refresh_services();
     if (sess->indigo_port && svc_open(&g_indigo_conn, sess->tunnel_addr, sess->indigo_port) == 0) {
         g_indigo_connected = 1;
         return &g_indigo_conn;
@@ -707,13 +681,12 @@ static void perform_edge_flick(svc_conn *c, double from_y, double to_y, int step
 static void method_button_named(int fd, long id, const char *button)
 {
     const api_session *sess = g_session;
+    if (!sess) { reply_error(fd, id, "not_ready", "engine not bound to a device session"); return; }
 
     /* 1. If Indigo HID service is available, dispatch native hardware button */
     if (sess->indigo_port) {
         int rc = -1;
-        if (!strcmp(button, "home")) {
-            rc = indigo_press(sess, 0x0C, 0x40, 50); /* Consumer / Menu (Home) */
-        } else if (!strcmp(button, "lock") || !strcmp(button, "power")) {
+        if (!strcmp(button, "lock") || !strcmp(button, "power")) {
             rc = indigo_press(sess, 0x0C, 0x30, 500); /* Consumer / Power */
         } else if (!strcmp(button, "volume_up") || !strcmp(button, "volumeUp")) {
             rc = indigo_press(sess, 0x0C, 0xE9, 50); /* Consumer / Volume Increment */
@@ -738,6 +711,14 @@ static void method_button_named(int fd, long id, const char *button)
     }
 
     if (!sess->hid_port) {
+        /* Fall back to indigo menu button if universalhidservice is not present */
+        if (sess->indigo_port && !strcmp(button, "home")) {
+            if (indigo_press(sess, 0x0C, 0x40, 50) == 0) {
+                if (g_media) media_request_keyframe(g_media);
+                send_line(fd, "{\"id\":%ld,\"ok\":true,\"result\":{}}", id);
+                return;
+            }
+        }
         reply_error(fd, id, "unavailable", "the device did not offer universalhidservice");
         return;
     }
@@ -746,6 +727,14 @@ static void method_button_named(int fd, long id, const char *button)
     svc_conn *c = hid_get_conn(sess);
     if (!c) {
         pthread_mutex_unlock(&g_hid_lock);
+        /* Fall back to indigo menu button if hid connection fails */
+        if (sess->indigo_port && !strcmp(button, "home")) {
+            if (indigo_press(sess, 0x0C, 0x40, 50) == 0) {
+                if (g_media) media_request_keyframe(g_media);
+                send_line(fd, "{\"id\":%ld,\"ok\":true,\"result\":{}}", id);
+                return;
+            }
+        }
         reply_error(fd, id, "unavailable", "cannot reach universalhidservice");
         return;
     }
@@ -1179,12 +1168,9 @@ static int app_invoke(int fd, long id, const char *feature, const uint8_t *input
     }
     svc_conn c;
     if (svc_open(&c, sess->tunnel_addr, sess->app_port) != 0) {
-        api_refresh_services();
-        if (svc_open(&c, sess->tunnel_addr, sess->app_port) != 0) {
-            pthread_mutex_unlock(&g_app_lock);
-            reply_error(fd, id, "unavailable", "cannot reach coredevice.appservice");
-            return -1;
-        }
+        pthread_mutex_unlock(&g_app_lock);
+        reply_error(fd, id, "unavailable", "cannot reach coredevice.appservice");
+        return -1;
     }
     char ua[37], ub[37];
     make_uuid(ua); make_uuid(ub);
@@ -1277,12 +1263,7 @@ static void method_list_apps(int fd, long id, const char *line)
         reply_error(fd, id, "unavailable", "the device did not offer installation_proxy");
         return;
     }
-    int s = relay_open(sess, sess->instproxy_port, 30);
-    if (s < 0) {
-        /* Service port might have rotated on device - refresh from RSD and retry once */
-        api_refresh_services();
-        s = relay_open(sess, sess->instproxy_port, 30);
-    }
+    int s = relay_open(sess, sess->instproxy_port, 2);
     if (s < 0) { reply_error(fd, id, "unavailable", "cannot reach installation_proxy through the tunnel"); return; }
     const char *err = relay_checkin(s);
     if (err) { close(s); reply_error(fd, id, "internal_error", err); return; }
