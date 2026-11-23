@@ -364,7 +364,7 @@ static void *pump_device_to_host(void *arg) {
 }
 
 /* Defined below, at Layer 3b; the attach path probes candidate ports with it. */
-static int rsd_enumerate(const char *addr, long port, api_session *out);
+int rsd_enumerate(const char *addr, long port, api_session *out);
 
 /* ------------------------------------------------ attaching to an EXISTING CoreDevice tunnel
  *
@@ -624,10 +624,17 @@ static int rsd_connect(const char *addr, long port)
 }
 
 /* Ask RSD what the device offers, and print it. Returns the number of services, or -1. */
-static int rsd_enumerate(const char *addr, long port, api_session *out)
+static pthread_mutex_t g_rsd_enumerate_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int rsd_enumerate(const char *addr, long port, api_session *out)
 {
+    pthread_mutex_lock(&g_rsd_enumerate_lock);
     int fd = rsd_connect(addr, port);
-    if (fd < 0) { fprintf(stderr, "  cannot connect to [%s]:%ld\n", addr, port); return -1; }
+    if (fd < 0) {
+        fprintf(stderr, "  cannot connect to [%s]:%ld\n", addr, port);
+        pthread_mutex_unlock(&g_rsd_enumerate_lock);
+        return -1;
+    }
 
     static uint8_t reassembly[1 << 20];   /* the service map runs to tens of kilobytes */
     static uint8_t raw[1 << 16];
@@ -638,6 +645,7 @@ static int rsd_enumerate(const char *addr, long port, api_session *out)
     if (rp_rxpc_handshake(&s) != 0) {
         fprintf(stderr, "  RemoteXPC handshake failed\n");
         tun_close(fd);
+        pthread_mutex_unlock(&g_rsd_enumerate_lock);
         return -1;
     }
 
@@ -662,11 +670,12 @@ static int rsd_enumerate(const char *addr, long port, api_session *out)
     rp_xpc_dict_begin(&w);
     rp_xpc_dict_end(&w);
     rp_xpc_dict_end(&w);
-    if (w.overflow) { fprintf(stderr, "  handshake message overflowed\n"); tun_close(fd); return -1; }
+    if (w.overflow) { fprintf(stderr, "  handshake message overflowed\n"); tun_close(fd); pthread_mutex_unlock(&g_rsd_enumerate_lock); return -1; }
 
     if (rp_rxpc_send(&s, body, w.len, 0) != 0) {
         fprintf(stderr, "  could not send the RSD handshake\n");
         tun_close(fd);
+        pthread_mutex_unlock(&g_rsd_enumerate_lock);
         return -1;
     }
 
@@ -679,6 +688,7 @@ static int rsd_enumerate(const char *addr, long port, api_session *out)
              * wanted" are different faults and were previously indistinguishable. */
             fprintf(stderr, "  no RSD answer after %d message(s)\n", replies);
             tun_close(fd);
+            pthread_mutex_unlock(&g_rsd_enumerate_lock);
             return -1;
         }
         replies++;
@@ -695,6 +705,7 @@ static int rsd_enumerate(const char *addr, long port, api_session *out)
         if (replies > 20) {
             fprintf(stderr, "  gave up after %d messages without a Services map\n", replies);
             tun_close(fd);
+            pthread_mutex_unlock(&g_rsd_enumerate_lock);
             return -1;
         }
     }
@@ -790,6 +801,7 @@ static int rsd_enumerate(const char *addr, long port, api_session *out)
     }
 
     tun_close(fd);
+    pthread_mutex_unlock(&g_rsd_enumerate_lock);
     return count;
 }
 

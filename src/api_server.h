@@ -58,6 +58,10 @@ int imd_bringup(void **out_conn, char *udid_out, size_t udidlen,
 int imd_conn_send(void *conn, const void *buf, size_t n);
 int imd_conn_recv(void *conn, void *buf, size_t n);
 
+/* Forward declaration for dynamic service port rediscovery over RSD */
+typedef struct api_session api_session;
+int rsd_enumerate(const char *addr, long port, api_session *out);
+
 /* Bind a different device. Does not return on success.
  *
  * Implemented by re-executing this daemon with the new udid, rather than by unwinding the session

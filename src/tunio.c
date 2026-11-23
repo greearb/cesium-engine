@@ -12,6 +12,9 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <errno.h>
 #endif
 
 static int g_on;
@@ -59,7 +62,33 @@ int tun_connect(const char *addr, int port, int timeout_s)
         setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, bind_target, strlen(bind_target));
     }
 #endif
+
+    /* Non-blocking connect with 2.5s timeout so rotated/dead service ports fail fast without 31s hang */
+#ifndef _WIN32
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    int rc = connect(fd, (struct sockaddr *)&sa, sizeof sa);
+    if (rc < 0 && errno == EINPROGRESS) {
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        int pr = poll(&pfd, 1, 2500);
+        if (pr > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP))) {
+            int err = 0;
+            socklen_t elen = sizeof(err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+                rc = 0;
+            } else {
+                rc = -1;
+            }
+        } else {
+            rc = -1;
+        }
+    }
+    if (flags >= 0) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    if (rc != 0) { close(fd); return -1; }
+#else
     if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) { close(fd); return -1; }
+#endif
     return fd;
 }
 
