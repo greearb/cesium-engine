@@ -1169,7 +1169,19 @@ static int app_invoke(int fd, long id, const char *feature, const uint8_t *input
         return -1;
     }
     svc_conn c;
-    if (svc_open(&c, sess->tunnel_addr, sess->app_port) != 0) {
+    int connected = 0;
+    for (int retry = 0; retry < 3; retry++) {
+        if (svc_open(&c, sess->tunnel_addr, sess->app_port) == 0) {
+            connected = 1;
+            break;
+        }
+#ifndef _WIN32
+        usleep(150000);
+#else
+        Sleep(150);
+#endif
+    }
+    if (!connected) {
         pthread_mutex_unlock(&g_app_lock);
         reply_error(fd, id, "unavailable", "cannot reach coredevice.appservice");
         return -1;
@@ -1179,6 +1191,15 @@ static int app_invoke(int fd, long id, const char *feature, const uint8_t *input
     rp_xpc_obj out, reply;
     memset(&reply, 0, sizeof reply);
     int rc = rp_cd_invoke(&c.s, feature, NULL, input, n, ua, ub, &out, &reply);
+    if (rc != 0) {
+        /* Retry once if network dropped mid-call */
+        svc_close(&c);
+        if (svc_open(&c, sess->tunnel_addr, sess->app_port) == 0) {
+            make_uuid(ua); make_uuid(ub);
+            memset(&reply, 0, sizeof reply);
+            rc = rp_cd_invoke(&c.s, feature, NULL, input, n, ua, ub, &out, &reply);
+        }
+    }
     if (rc != 0) {
         /* CoreDevice.error carries a readable description; surface it instead of a stage name. */
         strbuf b = {0};
