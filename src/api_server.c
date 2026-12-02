@@ -214,7 +214,7 @@ typedef struct {
  * reassembly buffer would let two concurrent calls scribble over each other's replies. */
 static int g_consec_tun_fails = 0;
 
-static int svc_open(svc_conn *c, const char *addr, long port)
+static int svc_open_timeout(svc_conn *c, const char *addr, long port, int timeout_s)
 {
     c->fd = -1;
     /* 8 MB, not 1 MB. rp_rxpc_recv splits this in half (one accumulator per HTTP/2 stream), and
@@ -225,7 +225,7 @@ static int svc_open(svc_conn *c, const char *addr, long port)
     if (!c->reassembly || !c->raw) { free(c->reassembly); free(c->raw); return -1; }
 
     /* Connect through the tunnel (kernel socket, or lwIP when userspace mode is on). */
-    c->fd = tun_connect(addr, (int)port, 5);
+    c->fd = tun_connect(addr, (int)port, timeout_s);
     if (c->fd < 0) goto fail;
 
     rp_rxpc_io io = { svc_read, svc_write, &c->fd };
@@ -239,6 +239,11 @@ fail:
     free(c->reassembly); c->reassembly = NULL;
     free(c->raw); c->raw = NULL;
     return -1;
+}
+
+static int svc_open(svc_conn *c, const char *addr, long port)
+{
+    return svc_open_timeout(c, addr, port, 5);
 }
 
 static void svc_close(svc_conn *c)
@@ -1168,10 +1173,11 @@ static int app_invoke(int fd, long id, const char *feature, const uint8_t *input
         reply_error(fd, id, "unavailable", "the device did not offer coredevice.appservice");
         return -1;
     }
+    int timeout_s = (!strcmp(what, "launch")) ? 25 : 8;
     svc_conn c;
     int connected = 0;
     for (int retry = 0; retry < 3; retry++) {
-        if (svc_open(&c, sess->tunnel_addr, sess->app_port) == 0) {
+        if (svc_open_timeout(&c, sess->tunnel_addr, sess->app_port, timeout_s) == 0) {
             connected = 1;
             break;
         }
@@ -1191,10 +1197,11 @@ static int app_invoke(int fd, long id, const char *feature, const uint8_t *input
     rp_xpc_obj out, reply;
     memset(&reply, 0, sizeof reply);
     int rc = rp_cd_invoke(&c.s, feature, NULL, input, n, ua, ub, &out, &reply);
-    if (rc != 0) {
-        /* Retry once if network dropped mid-call */
+    if (rc != 0 && !reply.data && rc != RP_CD_ERR_BUILD &&
+        !(rc == RP_CD_ERR_NO_REPLY && !strcmp(what, "launch"))) {
+        /* Retry once if the transport dropped mid-call before receiving an answer */
         svc_close(&c);
-        if (svc_open(&c, sess->tunnel_addr, sess->app_port) == 0) {
+        if (svc_open_timeout(&c, sess->tunnel_addr, sess->app_port, timeout_s) == 0) {
             make_uuid(ua); make_uuid(ub);
             memset(&reply, 0, sizeof reply);
             rc = rp_cd_invoke(&c.s, feature, NULL, input, n, ua, ub, &out, &reply);
