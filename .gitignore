@@ -1,0 +1,4 @@
+*.o
+bin/
+cesium-engine
+.DS_Store
