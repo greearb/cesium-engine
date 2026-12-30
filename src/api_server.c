@@ -226,11 +226,25 @@ static int svc_open_timeout(svc_conn *c, const char *addr, long port, int timeou
 
     /* Connect through the tunnel (kernel socket, or lwIP when userspace mode is on). */
     c->fd = tun_connect(addr, (int)port, timeout_s);
-    if (c->fd < 0) goto fail;
+    if (c->fd < 0) {
+        int fails = __sync_add_and_fetch(&g_consec_tun_fails, 1);
+        if (fails >= 3 && g_session && g_session->rsd_port > 0 && port != g_session->rsd_port) {
+            int probe = tun_connect(addr, (int)g_session->rsd_port, 2);
+            if (probe >= 0) {
+                tun_close(probe);
+            } else {
+                fprintf(stderr, "\n  tunnel unreachable (%d consecutive failures, RSD port %ld dead) -- exiting for supervisor recovery\n",
+                        fails, g_session->rsd_port);
+                _exit(1);
+            }
+        }
+        goto fail;
+    }
 
     rp_rxpc_io io = { svc_read, svc_write, &c->fd };
     rp_rxpc_init(&c->s, io, c->reassembly, SVC_REASSEMBLY, c->raw, 1 << 16);
     if (rp_rxpc_handshake(&c->s) != 0) goto fail;
+    __sync_lock_test_and_set(&g_consec_tun_fails, 0);
     return 0;
 
 fail:
@@ -1173,10 +1187,10 @@ static int app_invoke(int fd, long id, const char *feature, const uint8_t *input
         reply_error(fd, id, "unavailable", "the device did not offer coredevice.appservice");
         return -1;
     }
-    int timeout_s = (!strcmp(what, "launch")) ? 25 : 8;
+    int timeout_s = (!strcmp(what, "launch")) ? 12 : 6;
     svc_conn c;
     int connected = 0;
-    for (int retry = 0; retry < 3; retry++) {
+    for (int retry = 0; retry < 2; retry++) {
         if (svc_open_timeout(&c, sess->tunnel_addr, sess->app_port, timeout_s) == 0) {
             connected = 1;
             break;
@@ -2775,15 +2789,17 @@ static void method_tunnel_info(int fd, long id)
     send_line(fd,
               "{\"id\":%ld,\"ok\":true,\"result\":{"
               "\"device_addr\":\"%s\",\"our_addr\":\"%s\",\"rsd_port\":%ld,"
-              "\"services\":{\"displayservice\":%ld,\"hid\":%ld,\"screenshot\":%ld,"
+              "\"services\":{\"displayservice\":%ld,\"hid\":%ld,\"indigo\":%ld,\"screenshot\":%ld,"
               "\"diagnostics_relay\":%ld,\"appservice\":%ld,\"syslog_relay\":%ld,\"installation_proxy\":%ld,"
-              "\"misagent\":%ld,\"mcinstall\":%ld,\"afc\":%ld,\"crash_copy\":%ld},"
+              "\"misagent\":%ld,\"mcinstall\":%ld,\"afc\":%ld,\"crash_copy\":%ld,"
+              "\"remoteax\":%ld,\"pasteboard\":%ld},"
               "\"udid\":\"%s\",\"screen_width\":%d,\"screen_height\":%d}}",
               id, s->tunnel_addr ? s->tunnel_addr : "",
               s->our_addr ? s->our_addr : "", s->rsd_port,
-              s->display_port, s->hid_port, s->screenshot_port,
+              s->display_port, s->hid_port, s->indigo_port, s->screenshot_port,
               s->diag_port, s->app_port, s->syslog_port, s->instproxy_port,
               s->misagent_port, s->mcinstall_port, s->afc_port, s->crashcopy_port,
+              s->remoteax_port, s->pasteboard_port,
               s->udid, s->screen_w, s->screen_h);
 }
 
@@ -3108,6 +3124,287 @@ static int listen_on(int port)
     return fd;
 }
 
+/* ------------------------------------------------------------------ clipboard (pasteboardservice)
+ *
+ * `com.apple.coredevice.pasteboardservice` speaks plain XPC dicts directly over RemoteXPC
+ * (no CoreDevice feature/action envelope): `command` = "PULL" / "SET".
+ */
+static void method_get_clipboard(int fd, long id)
+{
+    const api_session *sess = g_session;
+    if (!sess || !sess->pasteboard_port) {
+        reply_error(fd, id, "unavailable", "device did not offer coredevice.pasteboardservice");
+        return;
+    }
+
+    uint8_t body[256];
+    rp_xpc_writer w;
+    rp_xpc_writer_init(&w, body, sizeof body);
+    rp_xpc_dict_begin(&w);
+    rp_xpc_set_string(&w, "command", "PULL");
+    rp_xpc_set_string(&w, "pasteboardName", "general");
+    rp_xpc_key(&w, "dataPolicy");
+    rp_xpc_dict_begin(&w);
+    rp_xpc_key(&w, "promiseSecondary");
+    rp_xpc_dict_begin(&w);
+    rp_xpc_dict_end(&w);
+    rp_xpc_dict_end(&w);
+    rp_xpc_dict_end(&w);
+    if (w.overflow) { reply_error(fd, id, "internal_error", "request build overflow"); return; }
+
+    svc_conn c;
+    if (svc_open(&c, sess->tunnel_addr, sess->pasteboard_port) != 0) {
+        reply_error(fd, id, "unavailable", "cannot reach coredevice.pasteboardservice");
+        return;
+    }
+    if (rp_rxpc_send(&c.s, body, w.len, 1) != 0) {
+        svc_close(&c);
+        reply_error(fd, id, "device_error", "failed sending PULL to pasteboardservice");
+        return;
+    }
+
+    rp_xpc_obj reply;
+    memset(&reply, 0, sizeof reply);
+    int got = 0;
+    for (int tries = 0; tries < 6; tries++) {
+        if (rp_rxpc_recv(&c.s, &reply) != 0) break;
+        if (!rp_xpc_is_empty_dict(&reply)) { got = 1; break; }
+    }
+    if (!got) {
+        svc_close(&c);
+        reply_error(fd, id, "device_error", "no reply from pasteboardservice");
+        return;
+    }
+
+    rp_xpc_obj pb, items;
+    if (rp_xpc_dict_get(&reply, "pasteboard", &pb) != 0) pb = reply;
+
+    const char *found_bytes = NULL;
+    size_t found_len = 0;
+    if (rp_xpc_dict_get(&pb, "items", &items) == 0) {
+        static const char *UTIS[] = { "public.utf8-plain-text", "public.plain-text", "public.text" };
+        size_t icur = 0;
+        rp_xpc_obj item;
+        while (!found_bytes && rp_xpc_array_next(&items, &icur, &item) == 0) {
+            rp_xpc_obj data_map;
+            if (rp_xpc_dict_get(&item, "data", &data_map) != 0) continue;
+            for (size_t u = 0; u < sizeof UTIS / sizeof UTIS[0]; u++) {
+                rp_xpc_obj datum, raw;
+                const uint8_t *bp = NULL;
+                size_t bn = 0;
+                if (rp_xpc_dict_get(&data_map, UTIS[u], &datum) == 0 &&
+                    rp_xpc_dict_get(&datum, "data", &raw) == 0 &&
+                    rp_xpc_get_data(&raw, &bp, &bn) == 0 && bp && bn > 0) {
+                    found_bytes = (const char *)bp;
+                    found_len = bn;
+                    break;
+                }
+            }
+        }
+    }
+
+    strbuf b = {0};
+    sb_printf(&b, "{\"id\":%ld,\"ok\":true,\"result\":{\"text\":", id);
+    if (found_bytes) {
+        char *tmp = malloc(found_len + 1);
+        if (tmp) {
+            memcpy(tmp, found_bytes, found_len);
+            tmp[found_len] = 0;
+            sb_json_string(&b, tmp);
+            free(tmp);
+        } else {
+            sb_puts(&b, "null");
+        }
+    } else {
+        sb_puts(&b, "null");
+    }
+    sb_puts(&b, "}}\n");
+    svc_close(&c);
+    if (b.p && !b.oom) send_all(fd, b.p, b.len);
+    else reply_error(fd, id, "internal_error", "out of memory formatting clipboard");
+    free(b.p);
+}
+
+static void method_set_clipboard(int fd, long id, const char *line)
+{
+    const api_session *sess = g_session;
+    if (!sess || !sess->pasteboard_port) {
+        reply_error(fd, id, "unavailable", "device did not offer coredevice.pasteboardservice");
+        return;
+    }
+
+    char text[4096] = {0};
+    if (json_string_field(line, "text", text, sizeof text) != 0) {
+        reply_error(fd, id, "bad_request", "set_clipboard requires \"text\"");
+        return;
+    }
+    size_t tlen = strlen(text);
+    size_t cap = tlen * 3 + 512;
+    uint8_t *body = malloc(cap);
+    if (!body) { reply_error(fd, id, "internal_error", "oom"); return; }
+
+    static const char *UTIS[] = { "public.utf8-plain-text", "public.plain-text", "public.text" };
+    rp_xpc_writer w;
+    rp_xpc_writer_init(&w, body, cap);
+    rp_xpc_dict_begin(&w);
+    rp_xpc_set_string(&w, "command", "SET");
+    rp_xpc_set_string(&w, "pasteboardName", "general");
+    rp_xpc_key(&w, "items");
+    rp_xpc_array_begin(&w);
+    rp_xpc_dict_begin(&w);
+    rp_xpc_key(&w, "types");
+    rp_xpc_array_begin(&w);
+    for (size_t u = 0; u < 3; u++) rp_xpc_string(&w, UTIS[u]);
+    rp_xpc_array_end(&w);
+    rp_xpc_key(&w, "data");
+    rp_xpc_dict_begin(&w);
+    for (size_t u = 0; u < 3; u++) {
+        rp_xpc_key(&w, UTIS[u]);
+        rp_xpc_dict_begin(&w);
+        rp_xpc_key(&w, "data");
+        rp_xpc_data(&w, text, tlen);
+        rp_xpc_dict_end(&w);
+    }
+    rp_xpc_dict_end(&w);
+    rp_xpc_dict_end(&w);
+    rp_xpc_array_end(&w);
+    rp_xpc_dict_end(&w);
+    if (w.overflow) { free(body); reply_error(fd, id, "internal_error", "clipboard payload overflow"); return; }
+
+    svc_conn c;
+    if (svc_open(&c, sess->tunnel_addr, sess->pasteboard_port) != 0) {
+        free(body);
+        reply_error(fd, id, "unavailable", "cannot reach coredevice.pasteboardservice");
+        return;
+    }
+    int s_rc = rp_rxpc_send(&c.s, body, w.len, 1);
+    free(body);
+    if (s_rc != 0) {
+        svc_close(&c);
+        reply_error(fd, id, "device_error", "failed sending SET to pasteboardservice");
+        return;
+    }
+
+    rp_xpc_obj reply;
+    memset(&reply, 0, sizeof reply);
+    int got = 0;
+    for (int tries = 0; tries < 6; tries++) {
+        if (rp_rxpc_recv(&c.s, &reply) != 0) break;
+        if (!rp_xpc_is_empty_dict(&reply)) { got = 1; break; }
+    }
+    svc_close(&c);
+    if (!got) {
+        reply_error(fd, id, "device_error", "no SET_REPLY from pasteboardservice");
+        return;
+    }
+    send_line(fd, "{\"id\":%ld,\"ok\":true,\"result\":{\"status\":\"ok\"}}", id);
+}
+
+/* ------------------------------------------------------------------ netns TCP tunnel bridge
+ *
+ * Bridges a single JSON-RPC TCP connection directly to an RSD service inside cesium-engine's
+ * isolated network namespace (remoteAXService, rsd, pasteboardservice, or explicit port).
+ */
+typedef struct {
+    int client_fd;
+    int tun_fd;
+} tunnel_bridge_ctx;
+
+static void *tunnel_rx_thread(void *arg)
+{
+    tunnel_bridge_ctx *ctx = (tunnel_bridge_ctx *)arg;
+    uint8_t buf[65536];
+    for (;;) {
+        long r = tun_read(ctx->tun_fd, buf, sizeof buf);
+        if (r <= 0) break;
+        ssize_t off = 0;
+        while (off < r) {
+            ssize_t w = send(ctx->client_fd, buf + off, (size_t)(r - off), 0);
+            if (w <= 0) goto done;
+            off += w;
+        }
+    }
+done:
+    shutdown(ctx->client_fd, SHUT_RDWR);
+    return NULL;
+}
+
+static int method_tunnel_connect(int fd, long id, const char *line)
+{
+    const api_session *sess = g_session;
+    if (!sess || !sess->tunnel_addr || !sess->tunnel_addr[0]) {
+        reply_error(fd, id, "unavailable", "tunnel not ready");
+        return 0;
+    }
+
+    char svc_name[128] = {0};
+    long target_port = json_number_field(line, "port", 0);
+    if (json_string_field(line, "service", svc_name, sizeof svc_name) == 0) {
+        if (!strcmp(svc_name, "remoteax") ||
+            !strcmp(svc_name, "com.apple.accessibility.axAuditDaemon.remoteAXService")) {
+            target_port = sess->remoteax_port;
+        } else if (!strcmp(svc_name, "pasteboard") ||
+                   !strcmp(svc_name, "com.apple.coredevice.pasteboardservice")) {
+            target_port = sess->pasteboard_port;
+        } else if (!strcmp(svc_name, "rsd")) {
+            target_port = sess->rsd_port;
+        }
+    }
+    if (target_port <= 0) {
+        reply_error(fd, id, "unavailable", "requested tunnel service port is not available");
+        return 0;
+    }
+
+    int tun_fd = tun_connect(sess->tunnel_addr, (int)target_port, 5);
+    if (tun_fd < 0) {
+        reply_error(fd, id, "unavailable", "failed connecting to device service port inside tunnel");
+        return 0;
+    }
+
+    send_line(fd, "{\"id\":%ld,\"ok\":true,\"result\":{\"port\":%ld,\"service\":\"%s\"}}",
+              id, target_port, svc_name[0] ? svc_name : "port");
+
+    /* Clear socket timeouts for long-lived DTX stream proxying */
+#ifndef _WIN32
+    if (!usernet_owns(tun_fd)) {
+        struct timeval z = { .tv_sec = 0, .tv_usec = 0 };
+        setsockopt(tun_fd, SOL_SOCKET, SO_RCVTIMEO, &z, sizeof z);
+        setsockopt(tun_fd, SOL_SOCKET, SO_SNDTIMEO, &z, sizeof z);
+    }
+#endif
+
+    tunnel_bridge_ctx ctx = { .client_fd = fd, .tun_fd = tun_fd };
+    pthread_t rx_thr;
+    if (pthread_create(&rx_thr, NULL, tunnel_rx_thread, &ctx) != 0) {
+        tun_close(tun_fd);
+        return 1;
+    }
+
+    uint8_t buf[65536];
+    for (;;) {
+        ssize_t r = recv(fd, buf, sizeof buf, 0);
+        if (r <= 0) break;
+        ssize_t off = 0;
+        while (off < r) {
+            long w = tun_write(tun_fd, buf + off, (size_t)(r - off));
+            if (w <= 0) goto tx_done;
+            off += w;
+        }
+    }
+tx_done:
+#ifndef _WIN32
+    if (!usernet_owns(tun_fd)) shutdown(tun_fd, SHUT_RDWR);
+    else tun_close(tun_fd);
+#endif
+    pthread_join(rx_thr, NULL);
+#ifndef _WIN32
+    if (!usernet_owns(tun_fd)) tun_close(tun_fd);
+#else
+    tun_close(tun_fd);
+#endif
+    return 1;
+}
+
 static void method_key(int fd, long id, const char *line)
 {
     const api_session *sess = g_session;
@@ -3131,50 +3428,53 @@ static void method_key(int fd, long id, const char *line)
     send_line(fd, "{\"id\":%ld,\"ok\":true,\"result\":{\"status\":\"keystrokes_injected\"}}", id);
 }
 
-static void dispatch(int fd, const char *line)
+static int dispatch(int fd, const char *line)
 {
     long id = json_number_field(line, "id", 0);
     char method[64] = {0};
     if (json_string_field(line, "method", method, sizeof method) != 0) {
         reply_error(fd, id, "bad_request", "no method");
-        return;
+        return 0;
     }
 
-    if (!strcmp(method, "ping"))              { method_ping(fd, id); return; }
-    if (!strcmp(method, "quit"))              { method_quit(fd, id); return; }
-    if (!strcmp(method, "activate"))          { method_activate(fd, id); return; }
-    if (!strcmp(method, "device_info"))       { method_device_info(fd, id, line); return; }
-    if (!strcmp(method, "list_devices"))      { method_list_devices(fd, id); return; }
-    if (!strcmp(method, "stream_info"))       { method_stream_info(fd, id); return; }
-    if (!strcmp(method, "press_button"))     { method_button(fd, id, line); return; }
-    if (!strcmp(method, "home"))             { method_button_named(fd, id, "home"); return; }
-    if (!strcmp(method, "app_switcher"))     { method_button_named(fd, id, "app_switcher"); return; }
-    if (!strcmp(method, "device_action"))    { method_device_action(fd, id, line); return; }
-    if (!strcmp(method, "list_apps"))        { method_list_apps(fd, id, line); return; }
-    if (!strcmp(method, "list_processes"))   { method_list_processes(fd, id); return; }
-    if (!strcmp(method, "launch_app"))       { method_launch_app(fd, id, line); return; }
-    if (!strcmp(method, "terminate_app"))    { method_terminate_app(fd, id, line); return; }
-    if (!strcmp(method, "install_app"))      { method_install_app(fd, id, line); return; }
-    if (!strcmp(method, "uninstall_app"))    { method_uninstall_app(fd, id, line); return; }
-    if (!strcmp(method, "get_app_icon"))     { method_get_app_icon(fd, id, line); return; }
-    if (!strcmp(method, "syslog"))           { method_syslog(fd, id); return; }
-    if (!strcmp(method, "list_profiles"))    { method_list_profiles(fd, id); return; }
-    if (!strcmp(method, "install_profile"))  { method_install_profile(fd, id, line); return; }
-    if (!strcmp(method, "remove_profile"))   { method_remove_profile(fd, id, line); return; }
-    if (!strcmp(method, "list_dir"))         { method_list_dir(fd, id, line); return; }
-    if (!strcmp(method, "read_file"))        { method_read_file(fd, id, line); return; }
-    if (!strcmp(method, "export_crashes"))   { method_export_crashes(fd, id, line); return; }
-    if (!strcmp(method, "select_device"))    { method_select_device(fd, id, line); return; }
-    if (!strcmp(method, "tunnel_info"))       { method_tunnel_info(fd, id); return; }
-    if (!strcmp(method, "settings_probe"))    { method_settings_probe(fd, id); return; }
-    if (!strcmp(method, "get_settings"))      { method_get_settings(fd, id); return; }
-    if (!strcmp(method, "set_setting"))       { method_set_setting(fd, id, line); return; }
-    if (!strcmp(method, "set_location"))      { method_set_location(fd, id, line, 0); return; }
-    if (!strcmp(method, "clear_location"))    { method_set_location(fd, id, line, 1); return; }
-    if (!strcmp(method, "take_screenshot") || !strcmp(method, "screenshot")) { method_screenshot(fd, id); return; }
-    if (!strcmp(method, "tap") || !strcmp(method, "touch")) { method_touch(fd, id, line, 0); return; }
-    if (!strcmp(method, "swipe"))             { method_touch(fd, id, line, 1); return; }
-    if (!strcmp(method, "key") || !strcmp(method, "type")) { method_key(fd, id, line); return; }
+    if (!strcmp(method, "ping"))              { method_ping(fd, id); return 0; }
+    if (!strcmp(method, "quit"))              { method_quit(fd, id); return 0; }
+    if (!strcmp(method, "activate"))          { method_activate(fd, id); return 0; }
+    if (!strcmp(method, "device_info"))       { method_device_info(fd, id, line); return 0; }
+    if (!strcmp(method, "list_devices"))      { method_list_devices(fd, id); return 0; }
+    if (!strcmp(method, "stream_info"))       { method_stream_info(fd, id); return 0; }
+    if (!strcmp(method, "press_button"))     { method_button(fd, id, line); return 0; }
+    if (!strcmp(method, "home"))             { method_button_named(fd, id, "home"); return 0; }
+    if (!strcmp(method, "app_switcher"))     { method_button_named(fd, id, "app_switcher"); return 0; }
+    if (!strcmp(method, "device_action"))    { method_device_action(fd, id, line); return 0; }
+    if (!strcmp(method, "list_apps"))        { method_list_apps(fd, id, line); return 0; }
+    if (!strcmp(method, "list_processes"))   { method_list_processes(fd, id); return 0; }
+    if (!strcmp(method, "launch_app"))       { method_launch_app(fd, id, line); return 0; }
+    if (!strcmp(method, "terminate_app"))    { method_terminate_app(fd, id, line); return 0; }
+    if (!strcmp(method, "install_app"))      { method_install_app(fd, id, line); return 0; }
+    if (!strcmp(method, "uninstall_app"))    { method_uninstall_app(fd, id, line); return 0; }
+    if (!strcmp(method, "get_app_icon"))     { method_get_app_icon(fd, id, line); return 0; }
+    if (!strcmp(method, "syslog"))           { method_syslog(fd, id); return 0; }
+    if (!strcmp(method, "list_profiles"))    { method_list_profiles(fd, id); return 0; }
+    if (!strcmp(method, "install_profile"))  { method_install_profile(fd, id, line); return 0; }
+    if (!strcmp(method, "remove_profile"))   { method_remove_profile(fd, id, line); return 0; }
+    if (!strcmp(method, "list_dir"))         { method_list_dir(fd, id, line); return 0; }
+    if (!strcmp(method, "read_file"))        { method_read_file(fd, id, line); return 0; }
+    if (!strcmp(method, "export_crashes"))   { method_export_crashes(fd, id, line); return 0; }
+    if (!strcmp(method, "select_device"))    { method_select_device(fd, id, line); return 0; }
+    if (!strcmp(method, "tunnel_info"))       { method_tunnel_info(fd, id); return 0; }
+    if (!strcmp(method, "tunnel_connect"))    { return method_tunnel_connect(fd, id, line); }
+    if (!strcmp(method, "get_clipboard"))     { method_get_clipboard(fd, id); return 0; }
+    if (!strcmp(method, "set_clipboard"))     { method_set_clipboard(fd, id, line); return 0; }
+    if (!strcmp(method, "settings_probe"))    { method_settings_probe(fd, id); return 0; }
+    if (!strcmp(method, "get_settings"))      { method_get_settings(fd, id); return 0; }
+    if (!strcmp(method, "set_setting"))       { method_set_setting(fd, id, line); return 0; }
+    if (!strcmp(method, "set_location"))      { method_set_location(fd, id, line, 0); return 0; }
+    if (!strcmp(method, "clear_location"))    { method_set_location(fd, id, line, 1); return 0; }
+    if (!strcmp(method, "take_screenshot") || !strcmp(method, "screenshot")) { method_screenshot(fd, id); return 0; }
+    if (!strcmp(method, "tap") || !strcmp(method, "touch")) { method_touch(fd, id, line, 0); return 0; }
+    if (!strcmp(method, "swipe"))             { method_touch(fd, id, line, 1); return 0; }
+    if (!strcmp(method, "key") || !strcmp(method, "type")) { method_key(fd, id, line); return 0; }
 
     /* Named explicitly rather than lumped into one message, so the log says which capability is
      * missing rather than that something is. */
@@ -3182,6 +3482,7 @@ static void dispatch(int fd, const char *line)
     snprintf(msg, sizeof msg,
              "%s is not implemented by the C engine yet; run the Python engine for it", method);
     reply_error(fd, id, "not_implemented", msg);
+    return 0;
 }
 
 /* One thread per client.
@@ -3198,6 +3499,7 @@ static void *client_thread(void *arg)
     char in[8192];
     size_t in_len = 0;
 
+    int closed_by_dispatch = 0;
     for (;;) {
         ssize_t r = recv(fd, in + in_len, sizeof in - in_len - 1, 0);
         if (r <= 0) break;
@@ -3209,9 +3511,13 @@ static void *client_thread(void *arg)
             char *nl = strchr(start, '\n');
             if (!nl) break;
             *nl = 0;
-            if (*start) dispatch(fd, start);
+            if (*start && dispatch(fd, start)) {
+                closed_by_dispatch = 1;
+                break;
+            }
             start = nl + 1;
         }
+        if (closed_by_dispatch) break;
         size_t left = in_len - (size_t)(start - in);
         memmove(in, start, left);
         in_len = left;

@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <errno.h>
+#include <pthread.h>
 #include <time.h>
 
 #include <libimobiledevice/libimobiledevice.h>
@@ -304,36 +305,78 @@ int imd_bringup(void **out_conn, char *udid_out, size_t udidlen,
     return 0;
 }
 
+/* Serialize all OpenSSL/libimobiledevice I/O on the tunnel connection.
+ * OpenSSL SSL* objects are NOT thread-safe for concurrent SSL_read/SSL_write. */
+static pthread_mutex_t g_imd_ssl_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int imd_conn_get_fd(void *conn, int *fd_out)
+{
+    if (!conn || !fd_out) return -1;
+    int fd = -1;
+    if (idevice_connection_get_fd((idevice_connection_t)conn, &fd) != IDEVICE_E_SUCCESS || fd < 0)
+        return -1;
+    *fd_out = fd;
+    return 0;
+}
+
+/* Non-blocking or short-timeout receive of up to `n` bytes.
+ * Returns: 1 if *got_out > 0 bytes received, 0 on timeout (no data yet), -1 on EOF/error. */
+int imd_conn_recv_some(void *conn, void *buf, size_t n, size_t *got_out, unsigned int timeout_ms)
+{
+    if (got_out) *got_out = 0;
+    uint32_t got = 0;
+    pthread_mutex_lock(&g_imd_ssl_lock);
+    errno = 0;
+    idevice_error_t e = idevice_connection_receive_timeout(
+        (idevice_connection_t)conn, (char *)buf, (uint32_t)n, &got, timeout_ms);
+    pthread_mutex_unlock(&g_imd_ssl_lock);
+    if (e == IDEVICE_E_SUCCESS && got > 0) {
+        if (got_out) *got_out = (size_t)got;
+        return 1;
+    }
+    if (e == IDEVICE_E_TIMEOUT) {
+        return 0;
+    }
+    return -1;
+}
+
 /* Blocking send/recv over the idevice connection, for conn_t in cdhost.c (which cannot include
  * libimobiledevice.h without pulling plist into everything). Loop to exact byte counts. */
 int imd_conn_send(void *conn, const void *buf, size_t n)
 {
     size_t off = 0;
+    pthread_mutex_lock(&g_imd_ssl_lock);
     while (off < n) {
         uint32_t sent = 0;
-        if (idevice_connection_send((idevice_connection_t)conn, (const char *)buf + off, (uint32_t)(n - off), &sent) != IDEVICE_E_SUCCESS || sent == 0)
+        if (idevice_connection_send((idevice_connection_t)conn, (const char *)buf + off, (uint32_t)(n - off), &sent) != IDEVICE_E_SUCCESS || sent == 0) {
+            pthread_mutex_unlock(&g_imd_ssl_lock);
             return -1;
+        }
         off += sent;
     }
+    pthread_mutex_unlock(&g_imd_ssl_lock);
     return 0;
 }
 
 int imd_conn_recv(void *conn, void *buf, size_t n)
 {
     size_t off = 0;
+    int timeouts = 0;
     while (off < n) {
         uint32_t got = 0;
+        pthread_mutex_lock(&g_imd_ssl_lock);
         errno = 0;
-        idevice_error_t e = idevice_connection_receive_timeout((idevice_connection_t)conn, (char *)buf + off, (uint32_t)(n - off), &got, 30000);
-        if (e == IDEVICE_E_TIMEOUT) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-            errno = 0;
-            struct timespec ts = {0, 2000000L};
-            nanosleep(&ts, NULL);
+        idevice_error_t e = idevice_connection_receive_timeout(
+            (idevice_connection_t)conn, (char *)buf + off, (uint32_t)(n - off), &got, 5000);
+        pthread_mutex_unlock(&g_imd_ssl_lock);
+        if (e == IDEVICE_E_TIMEOUT) {
+            /* Mid-packet stall (already received partial bytes): abort instead of hanging forever */
+            if (off > 0 && ++timeouts >= 3) return -1;
             continue;
         }
         if (e != IDEVICE_E_SUCCESS || got == 0) return -1;
         off += got;
+        timeouts = 0;
     }
     return 0;
 }

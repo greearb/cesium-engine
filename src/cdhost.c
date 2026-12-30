@@ -363,6 +363,109 @@ static void *pump_device_to_host(void *arg) {
     return NULL;
 }
 
+#ifndef __APPLE__
+/* Single-threaded poll() pump for Linux TUN + libimobiledevice TLS tunnel.
+ * Keeps all SSL_read/SSL_write on one thread so bidirectional bursts (e.g. list_processes /
+ * launch_app replies + concurrent TCP ACKs) can never race inside OpenSSL and corrupt the tunnel. */
+static void *pump_multiplex_loop(void *arg) {
+    pump_t *p = arg;
+    int tun_fd = -1;
+    if (!p->tun->idev || imd_conn_get_fd(p->tun->idev, &tun_fd) != 0 || tun_fd < 0) {
+        pump_die("could not get tunnel socket fd");
+    }
+
+    uint8_t tx_buf[70000];
+    uint8_t rx_pkt[70000];
+
+    for (;;) {
+        struct pollfd fds[2];
+        fds[0].fd = p->utun;
+        fds[0].events = POLLIN;
+        fds[0].revents = 0;
+        fds[1].fd = tun_fd;
+        fds[1].events = POLLIN;
+        fds[1].revents = 0;
+
+        int pr = poll(fds, 2, 1000);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            pump_die("pump poll failed");
+        }
+        if (pr == 0) continue;
+
+        /* 1. Host -> Device (one IPv6 packet per turn to interleave fairly with RX) */
+        if (fds[0].revents & POLLIN) {
+            ssize_t n = read(p->utun, tx_buf, sizeof tx_buf);
+            if (n < 0) {
+                if (errno != EINTR && errno != EAGAIN) pump_die("tun read ended");
+            } else if (n == 0) {
+                pump_die("tun read ended");
+            } else {
+                if (cwrite(p->tun, tx_buf, (size_t)n) < 0) {
+                    pump_die("tunnel write failed");
+                }
+                p->tx++;
+            }
+        }
+        if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            pump_die("tun interface closed");
+        }
+
+        /* 2. Device -> Host (drain frames including any TLS-buffered packets; use 1ms timeout because
+         * libimobiledevice treats timeout==0 as infinite!) */
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            int drained = 0;
+            while (drained < 32) {
+                size_t got = 0;
+                int rc = imd_conn_recv_some(p->tun->idev, rx_pkt, IPV6_HDR_LEN, &got, 1);
+                if (rc < 0) {
+                    pump_die("tunnel read ended");
+                }
+                if (rc == 0) {
+                    if (fds[1].revents & (POLLHUP | POLLERR)) {
+                        pump_die("tunnel socket hangup");
+                    }
+                    break;
+                }
+                if (got < IPV6_HDR_LEN) {
+                    if (cread_n(p->tun, rx_pkt + got, IPV6_HDR_LEN - got) < 0) {
+                        pump_die("tunnel read ended mid-header");
+                    }
+                }
+                uint16_t plen = ntohs(*(uint16_t *)(rx_pkt + 4));
+                if (plen && cread_n(p->tun, rx_pkt + IPV6_HDR_LEN, plen) < 0) {
+                    pump_die("tunnel read ended mid-packet");
+                }
+                ssize_t w;
+                do { w = write(p->utun, rx_pkt, IPV6_HDR_LEN + plen); }
+                while (w < 0 && (errno == EINTR || errno == EAGAIN));
+                if (w < 0 && errno != EINVAL) {
+                    pump_die("tun write failed");
+                }
+                p->rx++;
+                drained++;
+
+                /* Interleave any waiting host TX immediately so ACKs never stall */
+                struct pollfd txp = { p->utun, POLLIN, 0 };
+                if (poll(&txp, 1, 0) > 0 && (txp.revents & POLLIN)) {
+                    ssize_t tn = read(p->utun, tx_buf, sizeof tx_buf);
+                    if (tn > 0) {
+                        if (cwrite(p->tun, tx_buf, (size_t)tn) < 0) {
+                            pump_die("tunnel write failed");
+                        }
+                        p->tx++;
+                    }
+                }
+            }
+        }
+        if (fds[1].revents & POLLNVAL) {
+            pump_die("tunnel socket invalid");
+        }
+    }
+    return NULL;
+}
+#endif
+
 /* Defined below, at Layer 3b; the attach path probes candidate ports with it. */
 static int rsd_enumerate(const char *addr, long port, api_session *out);
 
@@ -762,6 +865,8 @@ static int rsd_enumerate(const char *addr, long port, api_session *out)
         "com.apple.coredevice.deviceinfo",
         "com.apple.coredevice.locationservice",
         "com.apple.coredevice.hid.indigo",
+        "com.apple.accessibility.axAuditDaemon.remoteAXService",
+        "com.apple.coredevice.pasteboardservice",
     };
     for (size_t i = 0; i < sizeof want / sizeof want[0]; i++) {
         rp_xpc_obj svc, portv;
@@ -794,6 +899,8 @@ static int rsd_enumerate(const char *addr, long port, api_session *out)
                 else if (i == 16) out->deviceinfo_port = resolved;
                 else if (i == 17) out->location_port = resolved;
                 else if (i == 18) out->indigo_port = resolved;
+                else if (i == 19) out->remoteax_port = resolved;
+                else if (i == 20) out->pasteboard_port = resolved;
             }
         } else {
             printf("    %-46s MISSING\n", want[i]);
@@ -1077,10 +1184,24 @@ int main(int argc, char **argv) {
         }
         static pump_t pump;
         pump.utun = utun; pump.tun = &tun; pump.failed = 0; pump.reason = NULL;
+#ifndef __APPLE__
+        int tun_fd_check = -1;
+        if (tun.idev && imd_conn_get_fd(tun.idev, &tun_fd_check) == 0 && tun_fd_check >= 0) {
+            pthread_t tmux;
+            pthread_create(&tmux, NULL, pump_multiplex_loop, &pump);
+            printf("  pump running (single-thread poll mux, TLS-safe)\n");
+        } else {
+            pthread_t t1, t2;
+            pthread_create(&t1, NULL, pump_host_to_device, &pump);
+            pthread_create(&t2, NULL, pump_device_to_host, &pump);
+            printf("  pump running\n");
+        }
+#else
         pthread_t t1, t2;
         pthread_create(&t1, NULL, pump_host_to_device, &pump);
         pthread_create(&t2, NULL, pump_device_to_host, &pump);
         printf("  pump running\n");
+#endif
     }
 
     sleep(1);

@@ -57,6 +57,8 @@ int imd_bringup(void **out_conn, char *udid_out, size_t udidlen,
                 char *devname, size_t dnlen, char *prodver, size_t pvlen);
 int imd_conn_send(void *conn, const void *buf, size_t n);
 int imd_conn_recv(void *conn, void *buf, size_t n);
+int imd_conn_get_fd(void *conn, int *fd_out);
+int imd_conn_recv_some(void *conn, void *buf, size_t n, size_t *got_out, unsigned int timeout_ms);
 
 /* Bind a different device. Does not return on success.
  *
@@ -85,6 +87,8 @@ typedef struct {
     long        display_port;
     long        hid_port;
     long        indigo_port;          /* com.apple.coredevice.hid.indigo: hardware buttons */
+    long        remoteax_port;        /* com.apple.accessibility.axAuditDaemon.remoteAXService */
+    long        pasteboard_port;      /* com.apple.coredevice.pasteboardservice */
     long        diag_port;            /* diagnostics_relay.shim.remote: restart/shutdown/sleep */
     long        app_port;             /* coredevice.appservice: list/launch/terminate apps */
     long        syslog_port;          /* syslog_relay.shim.remote: the console stream */
